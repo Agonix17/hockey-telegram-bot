@@ -223,6 +223,84 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "published")
         self.assertEqual(row["moderation_note"], "Это не должно публиковаться.")
 
+    async def test_publish_and_edit_work_with_legacy_status_check(self):
+        legacy_dir = tempfile.TemporaryDirectory()
+        main.DB_PATH = Path(legacy_dir.name) / "legacy_status.sqlite3"
+        con = sqlite3.connect(main.DB_PATH)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE drafts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    post TEXT NOT NULL,
+                    original_post TEXT NOT NULL,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    moderation_note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL
+                        CHECK(status IN ('pending','published','rejected')),
+                    importance_rating INTEGER,
+                    writing_rating INTEGER,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(chat_id, message_id)
+                );
+                INSERT INTO drafts
+                    (chat_id,message_id,post,original_post,status)
+                VALUES
+                    ('-100123',77,'Пост для публикации','Пост для публикации','pending'),
+                    ('-100123',78,'Пост для изменения','Пост для изменения','pending');
+                """
+            )
+        finally:
+            con.close()
+
+        # The old CHECK constraint accepts only final statuses, not transient
+        # values such as "publishing" or "editing".
+        main.init_db()
+        bot = FakeBot()
+        context = types.SimpleNamespace(bot=bot)
+
+        publish_message = types.SimpleNamespace(
+            chat=FakeChat(),
+            message_id=77,
+            text="📝 ЧЕРНОВИК\n\nПост для публикации",
+            caption=None,
+        )
+        publish_query = FakeQuery("publish", publish_message)
+        await main.callback_handler(
+            types.SimpleNamespace(
+                callback_query=publish_query,
+                effective_user=types.SimpleNamespace(id=main.ADMIN_USER_ID),
+            ),
+            context,
+        )
+
+        edit_message = types.SimpleNamespace(
+            chat=FakeChat(),
+            message_id=78,
+            text="📝 ЧЕРНОВИК\n\nПост для изменения",
+            caption=None,
+        )
+        edit_query = FakeQuery("edit", edit_message)
+        await main.callback_handler(
+            types.SimpleNamespace(
+                callback_query=edit_query,
+                effective_user=types.SimpleNamespace(id=main.ADMIN_USER_ID),
+            ),
+            context,
+        )
+
+        publish_row = main.get_draft(1)
+        edit_row = main.get_draft(2)
+        self.assertEqual(publish_row["status"], "published")
+        self.assertEqual(publish_row["processing_action"], None)
+        self.assertEqual(edit_row["status"], "pending")
+        self.assertEqual(edit_row["processing_action"], "editing")
+        legacy_dir.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

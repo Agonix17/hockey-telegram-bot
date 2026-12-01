@@ -81,6 +81,7 @@ def _ensure_drafts_schema(con) -> None:
         "message_id": "INTEGER NOT NULL DEFAULT 0",
         "post": "TEXT NOT NULL DEFAULT ''",
         "original_post": "TEXT NOT NULL DEFAULT ''",
+        "processing_action": "TEXT",
         "source_url": "TEXT NOT NULL DEFAULT ''",
         "moderation_note": "TEXT NOT NULL DEFAULT ''",
         "status": "TEXT NOT NULL DEFAULT 'pending'",
@@ -145,6 +146,7 @@ def init_db() -> None:
                 message_id INTEGER NOT NULL,
                 post TEXT NOT NULL,
                 original_post TEXT NOT NULL DEFAULT '',
+                processing_action TEXT,
                 source_url TEXT NOT NULL DEFAULT '',
                 moderation_note TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -166,6 +168,7 @@ def init_db() -> None:
         )
         # Upgrade old schemas in place. Existing draft rows and feedback remain.
         _ensure_drafts_schema(con)
+        _ensure_column(con, "drafts", "processing_action", "TEXT")
         _ensure_column(con, "user_state", "prompt_message_id", "INTEGER")
 
 
@@ -431,7 +434,10 @@ async def callback_handler(
     if not row:
         await query.answer("Черновик не найден.", show_alert=True)
         return
-    if action in {"publish", "reject", "edit"} and row["status"] != "pending":
+    if action in {"publish", "reject", "edit"} and (
+        row["status"] != "pending"
+        or row["processing_action"] not in (None, "")
+    ):
         await query.answer("Этот черновик уже обработан.", show_alert=True)
         return
     if action in {"rate", "note_none"} and row["status"] != "published":
@@ -443,8 +449,11 @@ async def callback_handler(
     if action == "publish":
         with db() as con:
             changed = con.execute(
-                """UPDATE drafts SET status='publishing',updated_at=CURRENT_TIMESTAMP
-                   WHERE id=? AND status='pending'""",
+                """UPDATE drafts
+                   SET processing_action='publishing',
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='pending'
+                     AND (processing_action IS NULL OR processing_action='')""",
                 (draft_id,),
             ).rowcount
         if not changed:
@@ -464,8 +473,10 @@ async def callback_handler(
         except Exception:
             with db() as con:
                 con.execute(
-                    """UPDATE drafts SET status='pending',updated_at=CURRENT_TIMESTAMP
-                       WHERE id=? AND status='publishing'""",
+                    """UPDATE drafts
+                       SET processing_action=NULL,
+                           updated_at=CURRENT_TIMESTAMP
+                       WHERE id=? AND processing_action='publishing'""",
                     (draft_id,),
                 )
             log.exception("Публикация черновика %s не удалась", draft_id)
@@ -479,8 +490,10 @@ async def callback_handler(
 
         with db() as con:
             con.execute(
-                """UPDATE drafts SET status='published',updated_at=CURRENT_TIMESTAMP
-                   WHERE id=? AND status='publishing'""",
+                """UPDATE drafts
+                   SET status='published', processing_action=NULL,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND processing_action='publishing'""",
                 (draft_id,),
             )
         try:
@@ -522,8 +535,11 @@ async def callback_handler(
     if action == "edit":
         with db() as con:
             changed = con.execute(
-                """UPDATE drafts SET status='editing',updated_at=CURRENT_TIMESTAMP
-                   WHERE id=? AND status='pending'""",
+                """UPDATE drafts
+                   SET processing_action='editing',
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='pending'
+                     AND (processing_action IS NULL OR processing_action='')""",
                 (draft_id,),
             ).rowcount
         if not changed:
@@ -631,9 +647,10 @@ async def channel_post_handler(
             return
         with db() as con:
             con.execute(
-                """UPDATE drafts SET post=?,status='pending',
+                """UPDATE drafts
+                   SET post=?, status='pending', processing_action=NULL,
                        updated_at=CURRENT_TIMESTAMP
-                   WHERE id=? AND status='editing'""",
+                   WHERE id=? AND processing_action='editing'""",
                 (text, draft_id),
             )
         clear_state()
