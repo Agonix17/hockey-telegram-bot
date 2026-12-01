@@ -748,4 +748,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Keep the host entry point stable while the isolated v2 storage and
+    # moderation workflow replaces the old schema-dependent implementation.
+    from bot_v2 import run
+
+    asyncio.run(run())

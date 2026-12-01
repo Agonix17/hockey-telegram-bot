@@ -30,11 +30,16 @@ def main() -> None:
 
     with sqlite3.connect(db_path) as con:
         con.row_factory = sqlite3.Row
+        table = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='v2_drafts'"
+        ).fetchone()
+        if not table:
+            parser.error("The bot has not created v2_drafts yet. Start the updated bot first.")
         rows = con.execute(
-            """SELECT id, created_at, updated_at, status, post,
-                      moderation_note, source_url, importance_rating,
+            """SELECT id, created_at, updated_at, status, original_post, post,
+                      reason, source_url, importance_rating,
                       writing_rating, note
-               FROM drafts
+               FROM v2_drafts
                ORDER BY created_at, id"""
         ).fetchall()
 
@@ -44,8 +49,9 @@ def main() -> None:
         "created_at",
         "updated_at",
         "status",
+        "original_post",
         "post",
-        "moderation_note",
+        "reason",
         "source_url",
         "importance_rating",
         "writing_rating",

@@ -24,6 +24,8 @@ def install_telegram_import_stubs():
     telegram.InlineKeyboardButton = InlineKeyboardButton
     telegram.InlineKeyboardMarkup = InlineKeyboardMarkup
     telegram.Update = type("Update", (), {})
+    constants = types.ModuleType("telegram.constants")
+    constants.ParseMode = types.SimpleNamespace(HTML="HTML")
 
     telegram_ext = types.ModuleType("telegram.ext")
     telegram_ext.Application = type("Application", (), {})
@@ -36,6 +38,7 @@ def install_telegram_import_stubs():
 
     sys.modules.setdefault("telegram", telegram)
     sys.modules.setdefault("telegram.ext", telegram_ext)
+    sys.modules.setdefault("telegram.constants", constants)
 
 
 install_telegram_import_stubs()
