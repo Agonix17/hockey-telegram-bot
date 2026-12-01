@@ -3,6 +3,7 @@ import logging
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -69,6 +70,7 @@ def _ensure_drafts_schema(con) -> None:
         "chat_id": ("draft_chat_id", "telegram_chat_id", "channel_id"),
         "message_id": ("telegram_message_id", "channel_message_id", "msg_id"),
         "post": ("draft_text", "text", "content"),
+        "original_post": ("original_text", "ai_post", "generated_post"),
         "source_url": ("source", "url"),
         "moderation_note": ("editorial_note", "reason"),
         "note": ("user_note", "comment"),
@@ -78,6 +80,7 @@ def _ensure_drafts_schema(con) -> None:
         "chat_id": "TEXT NOT NULL DEFAULT ''",
         "message_id": "INTEGER NOT NULL DEFAULT 0",
         "post": "TEXT NOT NULL DEFAULT ''",
+        "original_post": "TEXT NOT NULL DEFAULT ''",
         "source_url": "TEXT NOT NULL DEFAULT ''",
         "moderation_note": "TEXT NOT NULL DEFAULT ''",
         "status": "TEXT NOT NULL DEFAULT 'pending'",
@@ -122,6 +125,10 @@ def _ensure_drafts_schema(con) -> None:
         "UPDATE drafts SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL"
     )
     con.execute(
+        "UPDATE drafts SET original_post = post "
+        "WHERE original_post IS NULL OR original_post = ''"
+    )
+    con.execute(
         """CREATE INDEX IF NOT EXISTS drafts_chat_message_idx
            ON drafts(chat_id, message_id)"""
     )
@@ -137,6 +144,7 @@ def init_db() -> None:
                 chat_id TEXT NOT NULL,
                 message_id INTEGER NOT NULL,
                 post TEXT NOT NULL,
+                original_post TEXT NOT NULL DEFAULT '',
                 source_url TEXT NOT NULL DEFAULT '',
                 moderation_note TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -195,20 +203,72 @@ def get_or_create_draft(message):
                 con.execute(
                     """UPDATE drafts
                        SET post=?, moderation_note=?, source_url=?,
+                           original_post=CASE
+                             WHEN original_post IS NULL OR original_post=''
+                             THEN ? ELSE original_post END,
                            updated_at=CURRENT_TIMESTAMP
                        WHERE id=? AND status='pending'""",
-                    (post, moderation_note, source_url, row["id"]),
+                    (post, moderation_note, source_url, post, row["id"]),
                 )
                 row = con.execute(
                     "SELECT * FROM drafts WHERE id=?", (row["id"],)
                 ).fetchone()
             return row
 
+        fields = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "post": post,
+            "original_post": post,
+            "moderation_note": moderation_note,
+            "source_url": source_url,
+            "status": "pending",
+        }
+        table_info = con.execute("PRAGMA table_info(drafts)").fetchall()
+        columns = {item["name"] for item in table_info}
+        insert_fields = {key: value for key, value in fields.items() if key in columns}
+
+        # Older database versions may contain additional NOT NULL columns.
+        # Populate known legacy names from the current draft, and safely default
+        # any remaining required legacy field instead of failing the callback.
+        aliases = {
+            "draft_chat_id": chat_id,
+            "telegram_chat_id": chat_id,
+            "channel_id": chat_id,
+            "telegram_message_id": message_id,
+            "channel_message_id": message_id,
+            "msg_id": message_id,
+            "draft_text": post,
+            "text": post,
+            "content": post,
+            "original_text": post,
+            "ai_post": post,
+            "generated_post": post,
+            "source": source_url,
+            "url": source_url,
+            "editorial_note": moderation_note,
+            "reason": moderation_note,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        for item in table_info:
+            name = item["name"]
+            if name in insert_fields or item["pk"]:
+                continue
+            if name in aliases:
+                insert_fields[name] = aliases[name]
+            elif item["notnull"] and item["dflt_value"] is None:
+                data_type = (item["type"] or "").upper()
+                insert_fields[name] = (
+                    0 if any(token in data_type for token in ("INT", "REAL", "NUM")) else ""
+                )
+
+        insert_columns = list(insert_fields)
+        quoted_columns = ", ".join(f'"{name.replace(chr(34), chr(34) * 2)}"' for name in insert_columns)
+        placeholders = ", ".join("?" for _ in insert_columns)
         cur = con.execute(
-            """INSERT INTO drafts
-               (chat_id,message_id,post,moderation_note,source_url)
-               VALUES(?,?,?,?,?)""",
-            (chat_id, message_id, post, moderation_note, source_url),
+            f"INSERT INTO drafts ({quoted_columns}) VALUES ({placeholders})",
+            [insert_fields[name] for name in insert_columns],
         )
         return con.execute(
             "SELECT * FROM drafts WHERE id=?", (cur.lastrowid,)

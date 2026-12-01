@@ -126,10 +126,16 @@ class StorageTests(unittest.TestCase):
                 CREATE TABLE drafts (
                     message_id INTEGER,
                     draft_text TEXT,
-                    source_url TEXT
+                    source_url TEXT,
+                    original_post TEXT NOT NULL
                 );
-                INSERT INTO drafts(message_id,draft_text,source_url)
-                VALUES(12,'Старый сохранённый пост','https://example.com/old');
+                INSERT INTO drafts(message_id,draft_text,source_url,original_post)
+                VALUES(
+                    12,
+                    'Старый сохранённый пост',
+                    'https://example.com/old',
+                    'Старый исходный текст'
+                );
                 """
             )
         finally:
@@ -143,12 +149,14 @@ class StorageTests(unittest.TestCase):
 
         self.assertEqual(legacy_row["post"], "Старый сохранённый пост")
         self.assertEqual(legacy_row["source_url"], "https://example.com/old")
+        self.assertEqual(legacy_row["original_post"], "Старый исходный текст")
         self.assertEqual(legacy_row["chat_id"], "")
         self.assertEqual(legacy_row["status"], "pending")
 
         # New callback inserts should also work after the in-place migration.
         new_row = main.get_or_create_draft(FakeMessage())
         self.assertEqual(new_row["post"], "Только текст самого поста.")
+        self.assertEqual(new_row["original_post"], "Только текст самого поста.")
         self.assertIsNotNone(new_row["id"])
 
 
