@@ -105,6 +105,14 @@ def get_or_create_draft(message):
     raw = message.text or message.caption or ""
     post, moderation_note, source_url = parse_draft_message(raw)
     if not post:
+        log.error(
+            "Draft message parsed to empty post (chat_id=%s, message_id=%s, "
+            "text_length=%s, has_caption=%s)",
+            chat_id,
+            message_id,
+            len(raw),
+            bool(message.caption),
+        )
         raise ValueError("Черновик пустой: нечего сохранять или публиковать.")
 
     with db() as con:
@@ -236,7 +244,11 @@ async def callback_handler(
         return
 
     parts = (query.data or "").split(":")
-    action = parts[0]
+    action = parts[0].strip().lower()
+    # Earlier Make examples used "approve" for the publish button. Accept it
+    # as an alias so old inline keyboards do not fail after deployment.
+    if action == "approve":
+        action = "publish"
     draft_id = None
     row = None
 
