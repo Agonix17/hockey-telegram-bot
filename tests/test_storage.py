@@ -118,6 +118,39 @@ class StorageTests(unittest.TestCase):
         self.assertIn("moderation_note", draft_columns)
         self.assertIn("prompt_message_id", state_columns)
 
+    def test_migrates_legacy_drafts_table_missing_chat_id(self):
+        con = sqlite3.connect(main.DB_PATH)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE drafts (
+                    message_id INTEGER,
+                    draft_text TEXT,
+                    source_url TEXT
+                );
+                INSERT INTO drafts(message_id,draft_text,source_url)
+                VALUES(12,'Старый сохранённый пост','https://example.com/old');
+                """
+            )
+        finally:
+            con.close()
+
+        main.init_db()
+        with main.db() as con:
+            legacy_row = con.execute(
+                "SELECT * FROM drafts WHERE message_id=12"
+            ).fetchone()
+
+        self.assertEqual(legacy_row["post"], "Старый сохранённый пост")
+        self.assertEqual(legacy_row["source_url"], "https://example.com/old")
+        self.assertEqual(legacy_row["chat_id"], "")
+        self.assertEqual(legacy_row["status"], "pending")
+
+        # New callback inserts should also work after the in-place migration.
+        new_row = main.get_or_create_draft(FakeMessage())
+        self.assertEqual(new_row["post"], "Только текст самого поста.")
+        self.assertIsNotNone(new_row["id"])
+
 
 class FakeQuery:
     def __init__(self, data, message):

@@ -59,6 +59,74 @@ def _ensure_column(con, table: str, column: str, definition: str) -> None:
         con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _ensure_drafts_schema(con) -> None:
+    """Add current columns to an older drafts table without deleting old data."""
+    columns = {
+        row["name"] for row in con.execute("PRAGMA table_info(drafts)").fetchall()
+    }
+    aliases = {
+        "id": ("draft_id",),
+        "chat_id": ("draft_chat_id", "telegram_chat_id", "channel_id"),
+        "message_id": ("telegram_message_id", "channel_message_id", "msg_id"),
+        "post": ("draft_text", "text", "content"),
+        "source_url": ("source", "url"),
+        "moderation_note": ("editorial_note", "reason"),
+        "note": ("user_note", "comment"),
+    }
+    definitions = {
+        "id": "INTEGER",
+        "chat_id": "TEXT NOT NULL DEFAULT ''",
+        "message_id": "INTEGER NOT NULL DEFAULT 0",
+        "post": "TEXT NOT NULL DEFAULT ''",
+        "source_url": "TEXT NOT NULL DEFAULT ''",
+        "moderation_note": "TEXT NOT NULL DEFAULT ''",
+        "status": "TEXT NOT NULL DEFAULT 'pending'",
+        "importance_rating": "INTEGER",
+        "writing_rating": "INTEGER",
+        "note": "TEXT NOT NULL DEFAULT ''",
+        # SQLite cannot add a non-constant CURRENT_TIMESTAMP default to a
+        # populated table, so timestamps are backfilled below.
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
+    }
+
+    for column, definition in definitions.items():
+        old_columns = columns.copy()
+        if column not in columns:
+            con.execute(f"ALTER TABLE drafts ADD COLUMN {column} {definition}")
+            columns.add(column)
+            old_alias = next(
+                (name for name in aliases.get(column, ()) if name in old_columns),
+                None,
+            )
+            if old_alias:
+                con.execute(
+                    f'UPDATE drafts SET "{column}" = "{old_alias}"',
+                )
+
+    # Backfill IDs for legacy rows and keep future inserts addressable even if
+    # the old table did not declare id as INTEGER PRIMARY KEY.
+    con.execute("UPDATE drafts SET id = rowid WHERE id IS NULL")
+    con.execute(
+        """CREATE TRIGGER IF NOT EXISTS drafts_fill_id
+           AFTER INSERT ON drafts
+           WHEN NEW.id IS NULL
+           BEGIN
+             UPDATE drafts SET id = NEW.rowid WHERE rowid = NEW.rowid;
+           END"""
+    )
+    con.execute(
+        "UPDATE drafts SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"
+    )
+    con.execute(
+        "UPDATE drafts SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL"
+    )
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS drafts_chat_message_idx
+           ON drafts(chat_id, message_id)"""
+    )
+
+
 def init_db() -> None:
     with db() as con:
         con.executescript(
@@ -88,8 +156,8 @@ def init_db() -> None:
             );
             """
         )
-        # Safe upgrade path for an existing SQLite file created by an older bot.
-        _ensure_column(con, "drafts", "moderation_note", "TEXT NOT NULL DEFAULT ''")
+        # Upgrade old schemas in place. Existing draft rows and feedback remain.
+        _ensure_drafts_schema(con)
         _ensure_column(con, "user_state", "prompt_message_id", "INTEGER")
 
 
