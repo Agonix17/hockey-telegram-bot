@@ -1,14 +1,22 @@
 import asyncio
-import html
 import logging
 import os
-import re
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from draft_format import parse_draft_message, render_draft_message
+
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -18,29 +26,51 @@ log = logging.getLogger("hockey_bot")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_USER_ID = int(os.environ["ADMIN_USER_ID"])
-DRAFT_CHANNEL_ID = os.environ["DRAFT_CHANNEL_ID"]
-CHANNEL_ID = os.environ["CHANNEL_ID"]
+DRAFT_CHANNEL = os.environ["DRAFT_CHANNEL_ID"]
+PUBLISH_CHANNEL = os.environ["CHANNEL_ID"]
 DB_PATH = Path(os.getenv("DB_PATH", "data/hockey_bot.sqlite3"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-DRAFT_CHAT_ID = None
+
+DRAFT_CHAT_ID: Optional[int] = None
+PUBLISH_CHAT_ID: Optional[int] = None
+BOT_USER_ID: Optional[int] = None
 
 
+@contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
-    return con
+    con.execute("PRAGMA busy_timeout = 30000")
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
-def init_db():
+def _ensure_column(con, table: str, column: str, definition: str) -> None:
+    columns = {
+        row["name"] for row in con.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in columns:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def init_db() -> None:
     with db() as con:
         con.executescript(
             """
+            PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS drafts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id TEXT NOT NULL,
                 message_id INTEGER NOT NULL,
                 post TEXT NOT NULL,
                 source_url TEXT NOT NULL DEFAULT '',
+                moderation_note TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 importance_rating INTEGER,
                 writing_rating INTEGER,
@@ -53,26 +83,73 @@ def init_db():
                 user_id INTEGER PRIMARY KEY,
                 action TEXT NOT NULL,
                 draft_id INTEGER NOT NULL,
+                prompt_message_id INTEGER,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
+        # Safe upgrade path for an existing SQLite file created by an older bot.
+        _ensure_column(con, "drafts", "moderation_note", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(con, "user_state", "prompt_message_id", "INTEGER")
 
 
-def get_draft(draft_id):
+def get_draft(draft_id: int):
     with db() as con:
         return con.execute("SELECT * FROM drafts WHERE id=?", (draft_id,)).fetchone()
 
 
-def set_state(action, draft_id):
+def get_or_create_draft(message):
+    """Save a Make-posted draft the first time its inline button is pressed."""
+    chat_id = str(message.chat.id)
+    message_id = message.message_id
+    raw = message.text or message.caption or ""
+    post, moderation_note, source_url = parse_draft_message(raw)
+    if not post:
+        raise ValueError("Черновик пустой: нечего сохранять или публиковать.")
+
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM drafts WHERE chat_id=? AND message_id=?",
+            (chat_id, message_id),
+        ).fetchone()
+        if row:
+            # Repair records created by the previous parser, but never overwrite
+            # a draft that has already been edited or processed.
+            if row["status"] == "pending":
+                con.execute(
+                    """UPDATE drafts
+                       SET post=?, moderation_note=?, source_url=?,
+                           updated_at=CURRENT_TIMESTAMP
+                       WHERE id=? AND status='pending'""",
+                    (post, moderation_note, source_url, row["id"]),
+                )
+                row = con.execute(
+                    "SELECT * FROM drafts WHERE id=?", (row["id"],)
+                ).fetchone()
+            return row
+
+        cur = con.execute(
+            """INSERT INTO drafts
+               (chat_id,message_id,post,moderation_note,source_url)
+               VALUES(?,?,?,?,?)""",
+            (chat_id, message_id, post, moderation_note, source_url),
+        )
+        return con.execute(
+            "SELECT * FROM drafts WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+
+
+def set_state(action: str, draft_id: int, prompt_message_id: Optional[int] = None):
     with db() as con:
         con.execute(
-            """INSERT INTO user_state(user_id,action,draft_id)
-               VALUES(?,?,?)
+            """INSERT INTO user_state(user_id,action,draft_id,prompt_message_id)
+               VALUES(?,?,?,?)
                ON CONFLICT(user_id) DO UPDATE SET
-               action=excluded.action,draft_id=excluded.draft_id,
-               updated_at=CURRENT_TIMESTAMP""",
-            (ADMIN_USER_ID, action, draft_id),
+                 action=excluded.action,
+                 draft_id=excluded.draft_id,
+                 prompt_message_id=excluded.prompt_message_id,
+                 updated_at=CURRENT_TIMESTAMP""",
+            (ADMIN_USER_ID, action, draft_id, prompt_message_id),
         )
 
 
@@ -83,60 +160,70 @@ def get_state():
         ).fetchone()
 
 
-def is_draft_chat(chat_id):
-    return DRAFT_CHAT_ID is not None and chat_id == DRAFT_CHAT_ID
-
-
 def clear_state():
     with db() as con:
         con.execute("DELETE FROM user_state WHERE user_id=?", (ADMIN_USER_ID,))
 
 
-def parse_draft_message(raw):
-    text = raw.strip()
-    text = re.sub(r"^📝\s*ЧЕРНОВИК.*?\n+", "", text, flags=re.I | re.S)
-    match = re.search(r"\n(?:🔗\s*)?Источник:\s*(\S+)\s*$", text, flags=re.I)
-    url = match.group(1) if match else ""
-    if match:
-        text = text[: match.start()].rstrip()
-    return text, url
-
-
-def moderation_keyboard(draft_id):
+def moderation_keyboard(draft_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Опубликовать", callback_data=f"publish:{draft_id}"),
-                InlineKeyboardButton("❌ Отклонить", callback_data=f"reject:{draft_id}"),
+                InlineKeyboardButton(
+                    "✅ Опубликовать", callback_data=f"publish:{draft_id}"
+                ),
+                InlineKeyboardButton(
+                    "❌ Отклонить", callback_data=f"reject:{draft_id}"
+                ),
             ],
             [InlineKeyboardButton("✏️ Изменить", callback_data=f"edit:{draft_id}")],
         ]
     )
 
 
-def rating_keyboard(draft_id, metric):
+def rating_keyboard(draft_id: int, metric: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton(str(n), callback_data=f"rate:{metric}:{draft_id}:{n}")
-            for n in range(5, 0, -1)
-        ]]
+        [
+            [
+                InlineKeyboardButton(
+                    str(value), callback_data=f"rate:{metric}:{draft_id}:{value}"
+                )
+                for value in range(5, 0, -1)
+            ]
+        ]
     )
 
 
-def note_keyboard(draft_id):
+def note_keyboard(draft_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton("Без примечаний", callback_data=f"note_none:{draft_id}")]]
     )
 
 
-def review_caption(post, source_url=""):
-    text = f"📝 ЧЕРНОВИК\n\n{post.strip()}"
-    if source_url:
-        text += f"\n\n🔗 Источник: {source_url}"
-    return text
+def draft_status_text(status: str, row) -> str:
+    labels = {
+        "rejected": "❌ ОТКЛОНЕНО",
+        "published": "✅ ОПУБЛИКОВАНО",
+    }
+    label = labels.get(status, "📝 ЧЕРНОВИК")
+    body = render_draft_message(
+        row["post"], row["moderation_note"], row["source_url"]
+    )
+    # Replace the draft heading with the final status while keeping the
+    # moderator-only note and source visible in the draft channel.
+    return body.replace("📝 ЧЕРНОВИК", label, 1)
 
 
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _send_admin_notice(context, text: str) -> None:
+    if DRAFT_CHAT_ID is None:
+        log.error("Не удалось отправить уведомление администратору: %s", text)
+        return
+    await context.bot.send_message(chat_id=DRAFT_CHAT_ID, text=text)
+
+
+async def callback_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     query = update.callback_query
     message = query.message if query else None
     if not query or not message or not update.effective_user:
@@ -144,161 +231,361 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_USER_ID:
         await query.answer("Нет доступа.", show_alert=True)
         return
-    if not is_draft_chat(message.chat.id):
+    if DRAFT_CHAT_ID is None or message.chat.id != DRAFT_CHAT_ID:
         await query.answer("Это не черновой канал.", show_alert=True)
         return
-    await query.answer()
+
     parts = (query.data or "").split(":")
     action = parts[0]
-    try:
-        draft_id = int(parts[1])
-    except (IndexError, ValueError):
+    draft_id = None
+    row = None
+
+    if action in {"publish", "reject", "edit"}:
+        if len(parts) == 2:
+            try:
+                draft_id = int(parts[1])
+            except ValueError:
+                await query.answer("Некорректная кнопка.", show_alert=True)
+                return
+            row = get_draft(draft_id)
+        elif len(parts) == 1:
+            try:
+                row = get_or_create_draft(message)
+                draft_id = int(row["id"])
+            except (ValueError, sqlite3.Error):
+                log.exception("Не удалось разобрать черновик из сообщения")
+                await query.answer(
+                    "Не удалось прочитать черновик. Проверь формат сообщения.",
+                    show_alert=True,
+                )
+                return
+        else:
+            await query.answer("Некорректная кнопка.", show_alert=True)
+            return
+    elif action == "rate" and len(parts) == 4:
+        metric = parts[1]
+        if metric not in {"importance", "writing"}:
+            await query.answer("Неизвестный тип оценки.", show_alert=True)
+            return
+        try:
+            draft_id = int(parts[2])
+            rating = int(parts[3])
+        except ValueError:
+            await query.answer("Некорректная оценка.", show_alert=True)
+            return
+        if rating not in range(1, 6):
+            await query.answer("Оценка должна быть от 1 до 5.", show_alert=True)
+            return
+        row = get_draft(draft_id)
+    elif action == "note_none" and len(parts) == 2:
+        try:
+            draft_id = int(parts[1])
+        except ValueError:
+            await query.answer("Некорректная кнопка.", show_alert=True)
+            return
+        row = get_draft(draft_id)
+    else:
+        await query.answer("Неизвестное действие.", show_alert=True)
         return
-    row = get_draft(draft_id)
+
     if not row:
         await query.answer("Черновик не найден.", show_alert=True)
         return
+    if action in {"publish", "reject", "edit"} and row["status"] != "pending":
+        await query.answer("Этот черновик уже обработан.", show_alert=True)
+        return
+    if action in {"rate", "note_none"} and row["status"] != "published":
+        await query.answer("Оценивать можно только опубликованный пост.", show_alert=True)
+        return
+
+    await query.answer()
 
     if action == "publish":
-        await context.bot.send_message(
-            chat_id=CHANNEL_ID, text=row["post"], disable_web_page_preview=True
-        )
+        with db() as con:
+            changed = con.execute(
+                """UPDATE drafts SET status='publishing',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='pending'""",
+                (draft_id,),
+            ).rowcount
+        if not changed:
+            await _send_admin_notice(
+                context, "⚠️ Черновик уже обрабатывается или был обработан."
+            )
+            return
+
+        try:
+            # Only the post body is published. The editorial note and RSS
+            # source are retained in SQLite and never sent to the public channel.
+            await context.bot.send_message(
+                chat_id=PUBLISH_CHAT_ID,
+                text=row["post"],
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            with db() as con:
+                con.execute(
+                    """UPDATE drafts SET status='pending',updated_at=CURRENT_TIMESTAMP
+                       WHERE id=? AND status='publishing'""",
+                    (draft_id,),
+                )
+            log.exception("Публикация черновика %s не удалась", draft_id)
+            await query.edit_message_text(
+                "⚠️ Не удалось опубликовать пост. Проверь права бота и чистовой канал.\n\n"
+                + draft_status_text("pending", row),
+                reply_markup=moderation_keyboard(draft_id),
+                disable_web_page_preview=True,
+            )
+            return
+
         with db() as con:
             con.execute(
-                "UPDATE drafts SET status='published',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                """UPDATE drafts SET status='published',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='publishing'""",
                 (draft_id,),
             )
-        await query.edit_message_text(
-            f"✅ <b>ОПУБЛИКОВАНО</b>\n\n{html.escape(row['post'])}\n\nОцени важность новости:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=rating_keyboard(draft_id, "importance"),
-        )
+        try:
+            await query.edit_message_text(
+                draft_status_text("published", row)
+                + "\n\nОцени важность новости:",
+                reply_markup=rating_keyboard(draft_id, "importance"),
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            # Publishing has succeeded; do not reset status and risk a duplicate.
+            log.exception(
+                "Пост опубликован, но не удалось обновить черновое сообщение %s",
+                draft_id,
+            )
+            await _send_admin_notice(
+                context,
+                "✅ Пост опубликован. Не удалось обновить сообщение модерации; "
+                "проверь чистовой канал.",
+            )
         return
 
     if action == "reject":
         with db() as con:
-            con.execute(
-                "UPDATE drafts SET status='rejected',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            changed = con.execute(
+                """UPDATE drafts SET status='rejected',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='pending'""",
                 (draft_id,),
-            )
-        await query.edit_message_reply_markup(reply_markup=None)
+            ).rowcount
+        if not changed:
+            await _send_admin_notice(context, "⚠️ Черновик уже был обработан.")
+            return
+        await query.edit_message_text(
+            draft_status_text("rejected", row),
+            disable_web_page_preview=True,
+        )
         return
 
     if action == "edit":
-        set_state("await_edit", draft_id)
-        await context.bot.send_message(
-            chat_id=DRAFT_CHANNEL_ID,
-            text="✏️ Пришли следующим сообщением исправленный текст поста.",
+        with db() as con:
+            changed = con.execute(
+                """UPDATE drafts SET status='editing',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='pending'""",
+                (draft_id,),
+            ).rowcount
+        if not changed:
+            await _send_admin_notice(context, "⚠️ Черновик уже обрабатывается.")
+            return
+        await query.edit_message_reply_markup(reply_markup=None)
+        prompt = await context.bot.send_message(
+            chat_id=DRAFT_CHAT_ID,
+            text=(
+                "✏️ Пришли следующим сообщением в этот черновой канал "
+                "исправленный текст поста.\n"
+                "Отправляй только текст публикации. Сообщения самого бота "
+                "не будут приняты как исправление."
+            ),
         )
+        set_state("await_edit", draft_id, prompt.message_id)
         return
 
-    if action == "rate" and len(parts) == 4:
-        metric, value = parts[1], int(parts[3])
+    if action == "rate":
         column = "importance_rating" if metric == "importance" else "writing_rating"
         with db() as con:
             con.execute(
-                f"UPDATE drafts SET {column}=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (value, draft_id),
+                f"""UPDATE drafts SET {column}=?,updated_at=CURRENT_TIMESTAMP
+                    WHERE id=? AND status='published'""",
+                (rating, draft_id),
             )
         if metric == "importance":
             await query.edit_message_text(
-                f"Оценка важности: {value}/5.\n\nОцени качество написания:",
+                draft_status_text("published", row)
+                + f"\n\nОценка важности: {rating}/5.\nОцени качество написания:",
                 reply_markup=rating_keyboard(draft_id, "writing"),
+                disable_web_page_preview=True,
             )
         else:
-            set_state("await_note", draft_id)
             await query.edit_message_text(
-                f"Оценка написания: {value}/5.\n\nЕсть примечание?",
+                draft_status_text("published", row)
+                + f"\n\nОценка важности: {row['importance_rating'] or '—'}/5."
+                + f"\nОценка написания: {rating}/5.\n"
+                + "Если есть примечание, ответь на это сообщение. "
+                + "Если нет — нажми кнопку.",
                 reply_markup=note_keyboard(draft_id),
+                disable_web_page_preview=True,
             )
+            set_state("await_note", draft_id, message.message_id)
         return
 
     if action == "note_none":
-        clear_state()
-        await query.edit_message_text("✅ Оценки сохранены. Примечаний нет.")
-
-
-async def channel_post_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.channel_post
-    if not message or not is_draft_chat(message.chat.id):
-        return
-    state = get_state()
-    if not state or not message.text:
-        return
-    draft_id = int(state["draft_id"])
-    if state["action"] == "await_edit":
+        state = get_state()
+        if state and state["draft_id"] == draft_id:
+            clear_state()
         with db() as con:
             con.execute(
-                "UPDATE drafts SET post=?,status='pending',updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (message.text.strip(), draft_id),
+                """UPDATE drafts SET note='',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='published'""",
+                (draft_id,),
             )
-        clear_state()
-        await context.bot.send_message(
-            chat_id=DRAFT_CHANNEL_ID,
-            text=review_caption(message.text),
-            reply_markup=moderation_keyboard(draft_id),
+        await query.edit_message_text(
+            draft_status_text("published", row) + "\n\n✅ Оценки сохранены. Примечаний нет.",
             disable_web_page_preview=True,
         )
-    elif state["action"] == "await_note":
+async def channel_post_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.channel_post
+    if not message or DRAFT_CHAT_ID is None or message.chat.id != DRAFT_CHAT_ID:
+        return
+    state = get_state()
+    if not state:
+        return
+
+    # Make uses this same bot token to post drafts. Ignore bot-authored posts,
+    # otherwise a new RSS draft arriving while an edit/note is pending could
+    # be mistaken for the user's reply.
+    if (
+        BOT_USER_ID is not None
+        and message.from_user is not None
+        and message.from_user.id == BOT_USER_ID
+    ):
+        return
+
+    reply = message.reply_to_message
+    expected_prompt_id = state["prompt_message_id"]
+    if not message.text:
+        return
+    # If Telegram provides reply metadata, only accept a reply to the current
+    # prompt. A regular new post is also accepted because channel clients do
+    # not always expose a reply action for channel posts.
+    if reply and expected_prompt_id is not None and reply.message_id != expected_prompt_id:
+        return
+
+    draft_id = int(state["draft_id"])
+    text = message.text.strip()
+    if not text:
+        await _send_admin_notice(
+            context, "⚠️ Получен пустой ответ. Отправь текст ответом на запрос бота."
+        )
+        return
+
+    if state["action"] == "await_edit":
+        if len(text) > 4096:
+            await _send_admin_notice(
+                context,
+                "⚠️ Текст длиннее лимита Telegram (4096 символов). Сократи пост и пришли ответом на запрос.",
+            )
+            return
         with db() as con:
             con.execute(
-                "UPDATE drafts SET note=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (message.text.strip(), draft_id),
+                """UPDATE drafts SET post=?,status='pending',
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='editing'""",
+                (text, draft_id),
             )
         clear_state()
-
-
-async def button_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Create a local draft record for a button message sent by Make."""
-    message = update.channel_post
-    if not message or not is_draft_chat(message.chat.id):
+        row = get_draft(draft_id)
+        try:
+            await context.bot.edit_message_text(
+                chat_id=DRAFT_CHAT_ID,
+                message_id=expected_prompt_id,
+                text="✅ Исправленный текст принят. Новый черновик ниже.",
+            )
+        except Exception:
+            log.exception("Не удалось обновить приглашение к редактированию")
+        if row:
+            await context.bot.send_message(
+                chat_id=DRAFT_CHAT_ID,
+                text=render_draft_message(
+                    row["post"], row["moderation_note"], row["source_url"]
+                ),
+                reply_markup=moderation_keyboard(draft_id),
+                disable_web_page_preview=True,
+            )
         return
-    raw = message.text or message.caption or ""
-    if "ЧЕРНОВИК" not in raw.upper():
-        return
-    post, source_url = parse_draft_message(raw)
-    with db() as con:
-        con.execute(
-            "INSERT OR IGNORE INTO drafts(chat_id,message_id,post,source_url) VALUES(?,?,?,?)",
-            (str(message.chat.id), message.message_id, post, source_url),
-        )
-        row = con.execute(
-            "SELECT id FROM drafts WHERE chat_id=? AND message_id=?",
-            (str(message.chat.id), message.message_id),
-        ).fetchone()
-    if row:
-        await context.bot.edit_message_reply_markup(
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            reply_markup=moderation_keyboard(int(row["id"])),
-        )
+
+    if state["action"] == "await_note":
+        with db() as con:
+            con.execute(
+                """UPDATE drafts SET note=?,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='published'""",
+                (text, draft_id),
+            )
+        clear_state()
+        try:
+            await context.bot.edit_message_text(
+                chat_id=DRAFT_CHAT_ID,
+                message_id=expected_prompt_id,
+                text="✅ Примечание сохранено вместе с оценками.",
+            )
+        except Exception:
+            log.exception("Не удалось обновить сообщение с запросом примечания")
 
 
-def build_app():
+async def verify_channel_permissions(bot) -> None:
+    global DRAFT_CHAT_ID, PUBLISH_CHAT_ID, BOT_USER_ID
+    me = await bot.get_me()
+    draft_chat = await bot.get_chat(DRAFT_CHANNEL)
+    publish_chat = await bot.get_chat(PUBLISH_CHANNEL)
+    if draft_chat.id == publish_chat.id:
+        raise RuntimeError("Черновой и чистовой каналы должны быть разными.")
+
+    for chat in (draft_chat, publish_chat):
+        member = await bot.get_chat_member(chat.id, me.id)
+        if member.status not in {"administrator", "creator"}:
+            raise RuntimeError(
+                f"Бот не является администратором канала {chat.title!r}."
+            )
+        if getattr(member, "can_post_messages", True) is False:
+            raise RuntimeError(
+                f"У бота нет права публиковать сообщения в канале {chat.title!r}."
+            )
+
+    DRAFT_CHAT_ID = draft_chat.id
+    PUBLISH_CHAT_ID = publish_chat.id
+    BOT_USER_ID = me.id
+    log.info("Черновой канал: %s (%s)", draft_chat.title, DRAFT_CHAT_ID)
+    log.info("Чистовой канал: %s (%s)", publish_chat.title, PUBLISH_CHAT_ID)
+
+
+def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, button_message_handler))
-    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, channel_post_handler))
+    app.add_handler(
+        MessageHandler(filters.UpdateType.CHANNEL_POST, channel_post_handler)
+    )
     return app
 
 
-async def main():
-    global DRAFT_CHAT_ID
+async def main() -> None:
     init_db()
     app = build_app()
-    log.info("Telegram-бот запущен в режиме polling")
     await app.initialize()
-    draft_chat = await app.bot.get_chat(DRAFT_CHANNEL_ID)
-    DRAFT_CHAT_ID = draft_chat.id
-    log.info("Черновой канал распознан: %s", DRAFT_CHAT_ID)
+    await verify_channel_permissions(app.bot)
     await app.start()
     if not app.updater:
-        raise RuntimeError("Telegram updater unavailable")
-    await app.updater.start_polling(drop_pending_updates=False)
+        raise RuntimeError("Telegram polling недоступен.")
+
+    log.info("Бот запущен в polling. На хосте должен работать только один экземпляр.")
     try:
+        await app.updater.start_polling(drop_pending_updates=False)
         await asyncio.Event().wait()
     finally:
-        await app.updater.stop()
+        if app.updater.running:
+            await app.updater.stop()
         await app.stop()
         await app.shutdown()
 
